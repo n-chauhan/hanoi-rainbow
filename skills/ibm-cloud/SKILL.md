@@ -33,7 +33,7 @@ Choose your path based on the task:
 
 **Networking** → Load [networking.md](references/networking.md)
 
-- VPC Networks, Load Balancers, DNS/CDN, Direct Link
+- VPC Networks, Load Balancers, DNS/CDN, Direct Link, Site-to-Site VPN
 
 ### 2. Architecture & Deployment Patterns
 
