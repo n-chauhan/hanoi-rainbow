@@ -302,9 +302,204 @@ resource "ibm_is_vpn_gateway_connection" "connection" {
 }
 ```
 
-### Client VPN
+### Client-to-Site VPN
 
-Use IBM Cloud VPN for Clients or third-party solutions.
+```bash
+# Create secret group for VPN certificates
+ibmcloud secrets-manager secret-group-create \
+  --name my-vpc-vpn-certs
+
+# Create Root CA
+ibmcloud secrets-manager configuration-create \
+  --config-type private_cert_configuration_root_ca \
+  --name my-vpc-root-ca \
+  --certificate-common-name "VPN Root CA" \
+  --private-cert-max-ttl 87600h
+
+# Create Intermediate CA signed by Root CA
+ibmcloud secrets-manager configuration-create \
+  --config-type private_cert_configuration_intermediate_ca \
+  --name my-vpc-intermediate-ca \
+  --certificate-common-name "VPN Intermediate CA" \
+  --private-cert-max-ttl 43800h \
+  --private-cert-signing-method internal \
+  --private-cert-issuer my-vpc-root-ca
+
+# Sign Intermediate CA
+ibmcloud secrets-manager configuration-action-create \
+  --name my-vpc-root-ca \
+  --config-type private_cert_configuration_root_ca \
+  --config-action-action-type private_cert_configuration_action_sign_intermediate \
+  --config-action-intermediate-certificate-authority my-vpc-intermediate-ca
+
+# Create certificate template
+ibmcloud secrets-manager configuration-create \
+  --config-type private_cert_configuration_template \
+  --name my-vpc-vpn-template \
+  --private-cert-ca-name my-vpc-intermediate-ca \
+  --private-cert-allow-any-name \
+  --private-cert-server-flag \
+  --private-cert-client-flag
+
+# Issue VPN server certificate
+ibmcloud secrets-manager secret-create \
+  --secret-type private_cert \
+  --secret-name my-vpc-vpn-server-cert \
+  --private-cert-template-name my-vpc-vpn-template \
+  --certificate-common-name "vpn.my-vpc.example.com" \
+  --secret-ttl 8760h \
+  --secret-group-id <SECRET-GROUP-ID>
+
+# Authorize VPN server to read certificate from Secrets Manager
+ibmcloud iam authorization-policy-create is secrets-manager SecretsReader \
+  --source-resource-type vpn-server \
+  --target-service-instance-id <SM-INSTANCE-ID>
+
+# Create dedicated VPN subnet
+ibmcloud is subnet-create my-vpc-vpn-subnet my-vpc \
+  --ipv4-cidr-block 10.240.64.0/24 \
+  --zone us-south-2
+
+# Create VPN server with IAM username authentication
+ibmcloud is vpn-server-create \
+  --name my-vpc-vpn \
+  --cert <VPN-CERT-CRN> \
+  --client-auth-methods username \
+  --client-ip-pool 172.21.0.0/22 \
+  --subnet <SUBNET-ID> \
+  --client-dns 161.26.0.10,161.26.0.11 \
+  --port 443 \
+  --protocol udp \
+  --enable-split-tunnel true
+
+# Add routes (VPC subnet, IBM CSE, IaaS)
+ibmcloud is vpn-server-route-create <VPN-SERVER-ID> \
+  --destination 10.240.0.0/16 --action deliver --name vpc-route
+ibmcloud is vpn-server-route-create <VPN-SERVER-ID> \
+  --destination 166.8.0.0/14 --action deliver --name cse-route
+ibmcloud is vpn-server-route-create <VPN-SERVER-ID> \
+  --destination 161.26.0.0/16 --action deliver --name iaas-route
+
+# Open inbound ports on security group for VPN clients
+ibmcloud is security-group-rule-add <SG-ID> inbound tcp \
+  --port-min 22 --port-max 22 --remote 172.21.0.0/22
+ibmcloud is security-group-rule-add <SG-ID> inbound tcp \
+  --port-min 443 --port-max 443 --remote 172.21.0.0/22
+ibmcloud is security-group-rule-add <SG-ID> inbound udp \
+  --port-min 443 --port-max 443 --remote 0.0.0.0/0
+ibmcloud is security-group-rule-add <SG-ID> inbound icmp \
+  --remote 172.21.0.0/22
+
+# Create IAM access group and attach VPN Client role
+ibmcloud iam access-group-create vpn-users-my-vpc
+ibmcloud iam access-group-policy-create vpn-users-my-vpc \
+  --roles "VPN Client" --service-name is
+
+# Add user and download client config
+ibmcloud iam access-group-user-add vpn-users-my-vpc user@example.com
+ibmcloud is vpn-server-client-configuration <VPN-SERVER-ID> --file my-vpc.ovpn
+```
+
+**Terraform:**
+
+```hcl
+resource "ibm_sm_secret_group" "vpn_certs" {
+  name = "my-vpc-vpn-certs"
+}
+
+resource "ibm_sm_private_certificate_configuration_root_ca" "root_ca" {
+  name        = "my-vpc-root-ca"
+  common_name = "VPN Root CA"
+  max_ttl     = "87600h"
+}
+
+resource "ibm_sm_private_certificate_configuration_intermediate_ca" "intermediate_ca" {
+  name           = "my-vpc-intermediate-ca"
+  common_name    = "VPN Intermediate CA"
+  max_ttl        = "43800h"
+  signing_method = "internal"
+  issuer         = ibm_sm_private_certificate_configuration_root_ca.root_ca.name
+}
+
+resource "ibm_sm_private_certificate_configuration_template" "vpn_template" {
+  name           = "my-vpc-vpn-template"
+  ca_name        = ibm_sm_private_certificate_configuration_intermediate_ca.intermediate_ca.name
+  allow_any_name = true
+  server_flag    = true
+  client_flag    = true
+}
+
+resource "ibm_sm_private_certificate" "vpn_cert" {
+  name            = "my-vpc-vpn-server-cert"
+  template        = ibm_sm_private_certificate_configuration_template.vpn_template.name
+  common_name     = "vpn.my-vpc.example.com"
+  ttl             = "8760h"
+  secret_group_id = ibm_sm_secret_group.vpn_certs.secret_group_id
+}
+
+resource "ibm_iam_authorization_policy" "vpn_to_sm" {
+  source_service_name         = "is"
+  source_resource_type        = "vpn-server"
+  target_service_name         = "secrets-manager"
+  target_resource_instance_id = var.secrets_manager_instance_id
+  roles                       = ["SecretsReader"]
+}
+
+resource "ibm_is_subnet" "vpn_subnet" {
+  name            = "my-vpc-vpn-subnet"
+  vpc             = ibm_is_vpc.vpc.id
+  zone            = "us-south-2"
+  ipv4_cidr_block = "10.240.64.0/24"
+  resource_group  = ibm_resource_group.rg.id
+}
+
+resource "ibm_is_vpn_server" "vpn" {
+  name                   = "my-vpc-vpn"
+  certificate_crn        = ibm_sm_private_certificate.vpn_cert.crn
+  client_auth_methods    = ["username"]
+  client_ip_pool         = "172.21.0.0/22"
+  subnets                = [ibm_is_subnet.vpn_subnet.id]
+  client_dns_server_ips  = ["161.26.0.10", "161.26.0.11"]
+  port                   = 443
+  protocol               = "udp"
+  enable_split_tunneling = true
+  resource_group         = ibm_resource_group.rg.id
+  depends_on             = [ibm_iam_authorization_policy.vpn_to_sm]
+}
+
+resource "ibm_is_vpn_server_route" "vpc_route" {
+  vpn_server  = ibm_is_vpn_server.vpn.id
+  destination = "10.240.0.0/16"
+  action      = "deliver"
+  name        = "vpc-route"
+}
+
+resource "ibm_is_vpn_server_route" "cse_route" {
+  vpn_server  = ibm_is_vpn_server.vpn.id
+  destination = "166.8.0.0/14"
+  action      = "deliver"
+  name        = "cse-route"
+}
+
+resource "ibm_is_vpn_server_route" "iaas_route" {
+  vpn_server  = ibm_is_vpn_server.vpn.id
+  destination = "161.26.0.0/16"
+  action      = "deliver"
+  name        = "iaas-route"
+}
+
+resource "ibm_iam_access_group" "vpn_users" {
+  name = "vpn-users-my-vpc"
+}
+
+resource "ibm_iam_access_group_policy" "vpn_client" {
+  access_group_id = ibm_iam_access_group.vpn_users.id
+  roles           = ["VPN Client"]
+  resources {
+    service = "is"
+  }
+}
+```
 
 ---
 
